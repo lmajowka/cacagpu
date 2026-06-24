@@ -172,31 +172,61 @@ __device__ void fe_mul(const fe *a, const fe *b, fe *r) {
 
 __device__ __forceinline__ void fe_sqr(const fe *a, fe *r) { fe_mul(a, a, r); }
 
-// Modular inverse via Fermat: a^(p-2) mod p, square-and-multiply over p-2.
-// p-2 = 0xFFFF...FFFFFFFEFFFFFC2D.
+// Modular inverse via the libsecp256k1 addition chain for p-2.
+// (p-2) has runs of 1-bits of lengths {1, 2, 22, 223}. ~255 squarings + 15 muls.
+// fe_mul/fe_sqr read both operands fully before writing the result, so in-place
+// output (output aliasing an input) is safe.
 __device__ void fe_inv(const fe *a, fe *r) {
-    const uint64_t PM2[4] = {
-        0xFFFFFFFEFFFFFC2DULL, 0xFFFFFFFFFFFFFFFFULL,
-        0xFFFFFFFFFFFFFFFFULL, 0xFFFFFFFFFFFFFFFFULL};
-    fe result;
-    fe_set_u64(&result, 1);
-    fe base;
-    fe_copy(&base, a);
-    for (int limb = 0; limb < 4; limb++) {
-        uint64_t e = PM2[limb];
-        for (int bit = 0; bit < 64; bit++) {
-            if (e & 1ULL) {
-                fe t;
-                fe_mul(&result, &base, &t);
-                fe_copy(&result, &t);
-            }
-            fe t2;
-            fe_sqr(&base, &t2);
-            fe_copy(&base, &t2);
-            e >>= 1;
-        }
-    }
-    fe_copy(r, &result);
+    fe x2, x3, x6, x9, x11, x22, x44, x88, x176, x220, x223, t1, t;
+
+    fe_sqr(a, &t);            fe_mul(&t, a, &x2);     // x2  = a^(2^2 - 1)
+    fe_sqr(&x2, &t);          fe_mul(&t, a, &x3);     // x3  = a^(2^3 - 1)
+
+    fe_copy(&t, &x3);
+    for (int i = 0; i < 3; i++) fe_sqr(&t, &t);
+    fe_mul(&t, &x3, &x6);                             // x6  = a^(2^6 - 1)
+
+    fe_copy(&t, &x6);
+    for (int i = 0; i < 3; i++) fe_sqr(&t, &t);
+    fe_mul(&t, &x3, &x9);                             // x9  = a^(2^9 - 1)
+
+    fe_copy(&t, &x9);
+    for (int i = 0; i < 2; i++) fe_sqr(&t, &t);
+    fe_mul(&t, &x2, &x11);                            // x11 = a^(2^11 - 1)
+
+    fe_copy(&t, &x11);
+    for (int i = 0; i < 11; i++) fe_sqr(&t, &t);
+    fe_mul(&t, &x11, &x22);                           // x22 = a^(2^22 - 1)
+
+    fe_copy(&t, &x22);
+    for (int i = 0; i < 22; i++) fe_sqr(&t, &t);
+    fe_mul(&t, &x22, &x44);                           // x44 = a^(2^44 - 1)
+
+    fe_copy(&t, &x44);
+    for (int i = 0; i < 44; i++) fe_sqr(&t, &t);
+    fe_mul(&t, &x44, &x88);                           // x88 = a^(2^88 - 1)
+
+    fe_copy(&t, &x88);
+    for (int i = 0; i < 88; i++) fe_sqr(&t, &t);
+    fe_mul(&t, &x88, &x176);                          // x176 = a^(2^176 - 1)
+
+    fe_copy(&t, &x176);
+    for (int i = 0; i < 44; i++) fe_sqr(&t, &t);
+    fe_mul(&t, &x44, &x220);                          // x220 = a^(2^220 - 1)
+
+    fe_copy(&t, &x220);
+    for (int i = 0; i < 3; i++) fe_sqr(&t, &t);
+    fe_mul(&t, &x3, &x223);                           // x223 = a^(2^223 - 1)
+
+    fe_copy(&t1, &x223);
+    for (int i = 0; i < 23; i++) fe_sqr(&t1, &t1);
+    fe_mul(&t1, &x22, &t1);
+    for (int i = 0; i < 5; i++) fe_sqr(&t1, &t1);
+    fe_mul(&t1, a, &t1);
+    for (int i = 0; i < 3; i++) fe_sqr(&t1, &t1);
+    fe_mul(&t1, &x2, &t1);
+    for (int i = 0; i < 2; i++) fe_sqr(&t1, &t1);
+    fe_mul(&t1, a, r);
 }
 
 // Big-endian 32-byte serialization (most significant byte first).
@@ -536,6 +566,25 @@ __global__ void k_hash160_batch(const uint8_t *keys, int n, uint8_t *out20) {
     hash160_from_affine(&x, oddY, out20 + idx * 20);
 }
 
+// One thread per element: r = a^(-1) mod p. in/out are n big-endian 32-byte fes.
+// Test helper for the addition-chain inverse. Inverse of 0 is defined as 0.
+__global__ void k_fe_inv_batch(const uint8_t *in, int n, uint8_t *out) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= n) return;
+    const uint8_t *eb = in + idx * 32;
+    fe a;
+#pragma unroll
+    for (int i = 0; i < 4; i++) {  // big-endian bytes -> little-endian limbs
+        uint64_t limb = 0;
+#pragma unroll
+        for (int b = 0; b < 8; b++) limb = (limb << 8) | eb[(3 - i) * 8 + b];
+        a.v[i] = limb;
+    }
+    fe r;
+    fe_inv(&a, &r);
+    fe_to_bytes_be(&r, out + idx * 32);
+}
+
 // Seeds one Jacobian point per lane from its starting scalar.
 __global__ void k_seed(const uint64_t *seeds, ECPoint *pts, int n_lanes) {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
@@ -684,6 +733,21 @@ extern "C" int gpu_hash160_batch(const uint8_t *keys, int n, uint8_t *out20) {
     e = cudaDeviceSynchronize();
     if (e == cudaSuccess) cudaMemcpy(out20, d_out, (size_t)n * 20, cudaMemcpyDeviceToHost);
     cudaFree(d_keys);
+    cudaFree(d_out);
+    return e == cudaSuccess ? 0 : -(int)e;
+}
+
+extern "C" int gpu_fe_inv_batch(const uint8_t *in, int n, uint8_t *out) {
+    uint8_t *d_in = nullptr, *d_out = nullptr;
+    cudaError_t e;
+    if ((e = cudaMalloc(&d_in, (size_t)n * 32)) != cudaSuccess) return -(int)e;
+    if ((e = cudaMalloc(&d_out, (size_t)n * 32)) != cudaSuccess) { cudaFree(d_in); return -(int)e; }
+    cudaMemcpy(d_in, in, (size_t)n * 32, cudaMemcpyHostToDevice);
+    int blocks = (n + 255) / 256;
+    k_fe_inv_batch<<<blocks, 256>>>(d_in, n, d_out);
+    e = cudaDeviceSynchronize();
+    if (e == cudaSuccess) cudaMemcpy(out, d_out, (size_t)n * 32, cudaMemcpyDeviceToHost);
+    cudaFree(d_in);
     cudaFree(d_out);
     return e == cudaSuccess ? 0 : -(int)e;
 }

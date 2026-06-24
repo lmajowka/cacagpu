@@ -20,6 +20,13 @@ int gpu_device_name(char *buf, int buflen);
  */
 int gpu_hash160_batch(const unsigned char *keys, int n, unsigned char *out20);
 
+/*
+ * Computes a^(-1) mod p for n field elements on the GPU (addition-chain inverse).
+ * in/out: n * 32 bytes each, big-endian. Inverse of 0 is defined as 0.
+ * Returns 0 on success, negative CUDA error code on failure. For testing.
+ */
+int gpu_fe_inv_batch(const unsigned char *in, int n, unsigned char *out);
+
 /* Opaque search context holding persistent device state across run calls. */
 typedef struct GpuSearchCtx GpuSearchCtx;
 

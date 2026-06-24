@@ -67,6 +67,32 @@ func gpuHash160Batch(keys [][]byte) ([][]byte, error) {
 	return result, nil
 }
 
+// gpuFeInvBatch computes the modular inverse (mod p) of each 32-byte big-endian
+// field element on the GPU. Used by the addition-chain inverse correctness test.
+func gpuFeInvBatch(elems [][]byte) ([][]byte, error) {
+	n := len(elems)
+	if n == 0 {
+		return nil, nil
+	}
+	flat := make([]byte, n*32)
+	for i, e := range elems {
+		copy(flat[i*32+32-len(e):(i+1)*32], e)
+	}
+	out := make([]byte, n*32)
+	rc := int(C.gpu_fe_inv_batch(
+		(*C.uchar)(unsafe.Pointer(&flat[0])),
+		C.int(n),
+		(*C.uchar)(unsafe.Pointer(&out[0]))))
+	if rc != 0 {
+		return nil, fmt.Errorf("gpu_fe_inv_batch failed (code %d)", -rc)
+	}
+	result := make([][]byte, n)
+	for i := range result {
+		result[i] = out[i*32 : (i+1)*32]
+	}
+	return result, nil
+}
+
 // gpuSearch is a handle to a running GPU search with persistent device state.
 type gpuSearch struct {
 	ctx    *C.GpuSearchCtx
