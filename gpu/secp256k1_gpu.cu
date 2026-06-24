@@ -609,7 +609,7 @@ __global__ void k_seed(const uint64_t *seeds, AffinePoint *pts, int n_lanes) {
     to_affine(&p, &pts[idx].x, &pts[idx].y);
 }
 
-#define LANES_PER_THREAD 16
+#define LANES_PER_THREAD 48
 
 // Search state shared with the host via device globals.
 __device__ uint32_t d_found_flag;
