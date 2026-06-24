@@ -609,6 +609,7 @@ __global__ void k_seed(const uint64_t *seeds, AffinePoint *pts, int n_lanes) {
     to_affine(&p, &pts[idx].x, &pts[idx].y);
 }
 
+// Tuned empirically on a GTX 1660 SUPER (sm_75); not a portable constant.
 #define LANES_PER_THREAD 48
 
 // Search state shared with the host via device globals.
@@ -667,7 +668,7 @@ __global__ void k_step(AffinePoint *pts, const uint64_t *seeds, int n_lanes,
             fe_sub(&pts[base + j].x, &gx, &denom[j]);  // x_j - gx
             fe_copy(&prefix[j], &acc);
             if (!fe_is_zero(&denom[j])) {
-                fe t; fe_mul(&acc, &denom[j], &t); fe_copy(&acc, &t);
+                fe roll; fe_mul(&acc, &denom[j], &roll); fe_copy(&acc, &roll);
             }
         }
         fe accinv;

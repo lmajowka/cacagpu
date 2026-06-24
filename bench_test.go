@@ -17,7 +17,7 @@ func BenchmarkGPUSearchThroughput(b *testing.B) {
 	target := make([]byte, 20) // todo-zero: nunca casa, o loop nunca sai cedo
 
 	mult := gpuSearchLaneMultiple()
-	nLanes := (1 << 20 / mult) * mult
+	nLanes := ((1 << 20) / mult) * mult
 	if nLanes < mult {
 		nLanes = mult
 	}
