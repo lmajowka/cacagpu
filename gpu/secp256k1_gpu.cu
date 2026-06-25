@@ -172,31 +172,61 @@ __device__ void fe_mul(const fe *a, const fe *b, fe *r) {
 
 __device__ __forceinline__ void fe_sqr(const fe *a, fe *r) { fe_mul(a, a, r); }
 
-// Modular inverse via Fermat: a^(p-2) mod p, square-and-multiply over p-2.
-// p-2 = 0xFFFF...FFFFFFFEFFFFFC2D.
+// Modular inverse via the libsecp256k1 addition chain for p-2.
+// (p-2) has runs of 1-bits of lengths {1, 2, 22, 223}. ~255 squarings + 15 muls.
+// fe_mul/fe_sqr read both operands fully before writing the result, so in-place
+// output (output aliasing an input) is safe.
 __device__ void fe_inv(const fe *a, fe *r) {
-    const uint64_t PM2[4] = {
-        0xFFFFFFFEFFFFFC2DULL, 0xFFFFFFFFFFFFFFFFULL,
-        0xFFFFFFFFFFFFFFFFULL, 0xFFFFFFFFFFFFFFFFULL};
-    fe result;
-    fe_set_u64(&result, 1);
-    fe base;
-    fe_copy(&base, a);
-    for (int limb = 0; limb < 4; limb++) {
-        uint64_t e = PM2[limb];
-        for (int bit = 0; bit < 64; bit++) {
-            if (e & 1ULL) {
-                fe t;
-                fe_mul(&result, &base, &t);
-                fe_copy(&result, &t);
-            }
-            fe t2;
-            fe_sqr(&base, &t2);
-            fe_copy(&base, &t2);
-            e >>= 1;
-        }
-    }
-    fe_copy(r, &result);
+    fe x2, x3, x6, x9, x11, x22, x44, x88, x176, x220, x223, t1, t;
+
+    fe_sqr(a, &t);            fe_mul(&t, a, &x2);     // x2  = a^(2^2 - 1)
+    fe_sqr(&x2, &t);          fe_mul(&t, a, &x3);     // x3  = a^(2^3 - 1)
+
+    fe_copy(&t, &x3);
+    for (int i = 0; i < 3; i++) fe_sqr(&t, &t);
+    fe_mul(&t, &x3, &x6);                             // x6  = a^(2^6 - 1)
+
+    fe_copy(&t, &x6);
+    for (int i = 0; i < 3; i++) fe_sqr(&t, &t);
+    fe_mul(&t, &x3, &x9);                             // x9  = a^(2^9 - 1)
+
+    fe_copy(&t, &x9);
+    for (int i = 0; i < 2; i++) fe_sqr(&t, &t);
+    fe_mul(&t, &x2, &x11);                            // x11 = a^(2^11 - 1)
+
+    fe_copy(&t, &x11);
+    for (int i = 0; i < 11; i++) fe_sqr(&t, &t);
+    fe_mul(&t, &x11, &x22);                           // x22 = a^(2^22 - 1)
+
+    fe_copy(&t, &x22);
+    for (int i = 0; i < 22; i++) fe_sqr(&t, &t);
+    fe_mul(&t, &x22, &x44);                           // x44 = a^(2^44 - 1)
+
+    fe_copy(&t, &x44);
+    for (int i = 0; i < 44; i++) fe_sqr(&t, &t);
+    fe_mul(&t, &x44, &x88);                           // x88 = a^(2^88 - 1)
+
+    fe_copy(&t, &x88);
+    for (int i = 0; i < 88; i++) fe_sqr(&t, &t);
+    fe_mul(&t, &x88, &x176);                          // x176 = a^(2^176 - 1)
+
+    fe_copy(&t, &x176);
+    for (int i = 0; i < 44; i++) fe_sqr(&t, &t);
+    fe_mul(&t, &x44, &x220);                          // x220 = a^(2^220 - 1)
+
+    fe_copy(&t, &x220);
+    for (int i = 0; i < 3; i++) fe_sqr(&t, &t);
+    fe_mul(&t, &x3, &x223);                           // x223 = a^(2^223 - 1)
+
+    fe_copy(&t1, &x223);
+    for (int i = 0; i < 23; i++) fe_sqr(&t1, &t1);
+    fe_mul(&t1, &x22, &t1);
+    for (int i = 0; i < 5; i++) fe_sqr(&t1, &t1);
+    fe_mul(&t1, a, &t1);
+    for (int i = 0; i < 3; i++) fe_sqr(&t1, &t1);
+    fe_mul(&t1, &x2, &t1);
+    for (int i = 0; i < 2; i++) fe_sqr(&t1, &t1);
+    fe_mul(&t1, a, r);
 }
 
 // Big-endian 32-byte serialization (most significant byte first).
@@ -510,6 +540,21 @@ __device__ void affine_from_jacobian(const ECPoint *p, const fe *zinv,
     *oddY = (y.v[0] & 1ULL) != 0;
 }
 
+// Affine point (x, y). Lanes are stored in this form during the search.
+struct AffinePoint {
+    fe x, y;
+};
+
+// Full Jacobian -> affine (x, y) conversion. One inversion; used only at seed time.
+__device__ void to_affine(const ECPoint *p, fe *ax, fe *ay) {
+    fe zinv, zinv2, zinv3;
+    fe_inv(&p->Z, &zinv);
+    fe_sqr(&zinv, &zinv2);
+    fe_mul(&p->X, &zinv2, ax);
+    fe_mul(&zinv2, &zinv, &zinv3);
+    fe_mul(&p->Y, &zinv3, ay);
+}
+
 // ---------------------------------------------------------------------------
 // Kernels
 // ---------------------------------------------------------------------------
@@ -536,22 +581,46 @@ __global__ void k_hash160_batch(const uint8_t *keys, int n, uint8_t *out20) {
     hash160_from_affine(&x, oddY, out20 + idx * 20);
 }
 
-// Seeds one Jacobian point per lane from its starting scalar.
-__global__ void k_seed(const uint64_t *seeds, ECPoint *pts, int n_lanes) {
+// One thread per element: r = a^(-1) mod p. in/out are n big-endian 32-byte fes.
+// Test helper for the addition-chain inverse. Inverse of 0 is defined as 0.
+__global__ void k_fe_inv_batch(const uint8_t *in, int n, uint8_t *out) {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= n_lanes) return;
-    scalar_mul_base(seeds + idx * 4, &pts[idx]);
+    if (idx >= n) return;
+    const uint8_t *eb = in + idx * 32;
+    fe a;
+#pragma unroll
+    for (int i = 0; i < 4; i++) {  // big-endian bytes -> little-endian limbs
+        uint64_t limb = 0;
+#pragma unroll
+        for (int b = 0; b < 8; b++) limb = (limb << 8) | eb[(3 - i) * 8 + b];
+        a.v[i] = limb;
+    }
+    fe r;
+    fe_inv(&a, &r);
+    fe_to_bytes_be(&r, out + idx * 32);
 }
 
-#define LANES_PER_THREAD 16
+// Seeds one affine point per lane from its starting scalar.
+__global__ void k_seed(const uint64_t *seeds, AffinePoint *pts, int n_lanes) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= n_lanes) return;
+    ECPoint p;
+    scalar_mul_base(seeds + idx * 4, &p);
+    to_affine(&p, &pts[idx].x, &pts[idx].y);
+}
+
+// Tuned empirically on a GTX 1660 SUPER (sm_75); not a portable constant.
+#define LANES_PER_THREAD 48
 
 // Search state shared with the host via device globals.
 __device__ uint32_t d_found_flag;
 __device__ uint64_t d_found_key[4];
 
-// Each thread walks LANES_PER_THREAD lanes forward for `steps` keys, hashing
-// each and comparing against the target. One batched inversion per thread/step.
-__global__ void k_step(ECPoint *pts, const uint64_t *seeds, int n_lanes,
+// Each thread walks LANES_PER_THREAD affine lanes forward for `steps` keys.
+// Per step: hash + compare every lane, then advance all by +G using ONE batched
+// inversion of (x_j - gx) (Montgomery), which both adds G and yields the new
+// affine coordinates.
+__global__ void k_step(AffinePoint *pts, const uint64_t *seeds, int n_lanes,
                        unsigned long long steps, unsigned long long step_base,
                        uint32_t t0, uint32_t t1, uint32_t t2, uint32_t t3, uint32_t t4) {
     int tid = blockIdx.x * blockDim.x + threadIdx.x;
@@ -565,40 +634,12 @@ __global__ void k_step(ECPoint *pts, const uint64_t *seeds, int n_lanes,
     for (unsigned long long s = 0; s < steps; s++) {
         if (d_found_flag) return;
 
-        // Batched (Montgomery) inversion of the lanes' Z values.
-        fe prefix[LANES_PER_THREAD];
-        fe acc;
-        fe_set_u64(&acc, 1);
+        // 1) Hash each lane's current point and compare to the target.
         for (int j = 0; j < LANES_PER_THREAD; j++) {
-            fe_copy(&prefix[j], &acc);
-            if (!fe_is_zero(&pts[base + j].Z)) {
-                fe t;
-                fe_mul(&acc, &pts[base + j].Z, &t);
-                fe_copy(&acc, &t);
-            }
-        }
-        fe accinv;
-        fe_inv(&acc, &accinv);
-
-        fe zinv[LANES_PER_THREAD];
-        for (int j = LANES_PER_THREAD - 1; j >= 0; j--) {
-            if (!fe_is_zero(&pts[base + j].Z)) {
-                fe_mul(&accinv, &prefix[j], &zinv[j]);
-                fe t;
-                fe_mul(&accinv, &pts[base + j].Z, &t);
-                fe_copy(&accinv, &t);
-            } else {
-                fe_set_zero(&zinv[j]);
-            }
-        }
-
-        for (int j = 0; j < LANES_PER_THREAD; j++) {
-            if (fe_is_zero(&pts[base + j].Z)) continue;
-            fe x;
-            bool oddY;
-            affine_from_jacobian(&pts[base + j], &zinv[j], &x, &oddY);
+            const fe *x = &pts[base + j].x;
+            bool oddY = (pts[base + j].y.v[0] & 1ULL) != 0;
             uint8_t h[20];
-            hash160_from_affine(&x, oddY, h);
+            hash160_from_affine(x, oddY, h);
             uint32_t w0 = (uint32_t)h[0] | ((uint32_t)h[1] << 8) | ((uint32_t)h[2] << 16) | ((uint32_t)h[3] << 24);
             uint32_t w1 = (uint32_t)h[4] | ((uint32_t)h[5] << 8) | ((uint32_t)h[6] << 16) | ((uint32_t)h[7] << 24);
             uint32_t w2 = (uint32_t)h[8] | ((uint32_t)h[9] << 8) | ((uint32_t)h[10] << 16) | ((uint32_t)h[11] << 24);
@@ -606,7 +647,6 @@ __global__ void k_step(ECPoint *pts, const uint64_t *seeds, int n_lanes,
             uint32_t w4 = (uint32_t)h[16] | ((uint32_t)h[17] << 8) | ((uint32_t)h[18] << 16) | ((uint32_t)h[19] << 24);
             if (w0 == t0 && w1 == t1 && w2 == t2 && w3 == t3 && w4 == t4) {
                 if (atomicCAS(&d_found_flag, 0u, 1u) == 0u) {
-                    // key = seed[lane] + (step_base + s)
                     const uint64_t *sd = seeds + (base + j) * 4;
                     unsigned long long add = step_base + s;
                     u128 c = (u128)sd[0] + add;
@@ -619,11 +659,39 @@ __global__ void k_step(ECPoint *pts, const uint64_t *seeds, int n_lanes,
             }
         }
 
-        // Advance every lane by +G.
+        // 2) Advance every lane by +G via batched inversion of (x_j - gx).
+        fe denom[LANES_PER_THREAD];
+        fe prefix[LANES_PER_THREAD];
+        fe acc;
+        fe_set_u64(&acc, 1);
         for (int j = 0; j < LANES_PER_THREAD; j++) {
-            ECPoint nr;
-            point_add_affine(&pts[base + j], &gx, &gy, &nr);
-            pts[base + j] = nr;
+            fe_sub(&pts[base + j].x, &gx, &denom[j]);  // x_j - gx
+            fe_copy(&prefix[j], &acc);
+            if (!fe_is_zero(&denom[j])) {
+                fe roll; fe_mul(&acc, &denom[j], &roll); fe_copy(&acc, &roll);
+            }
+        }
+        fe accinv;
+        fe_inv(&acc, &accinv);
+
+        for (int j = LANES_PER_THREAD - 1; j >= 0; j--) {
+            if (fe_is_zero(&denom[j])) continue;  // x_j == gx: unreachable in range
+            fe inv, t;
+            fe_mul(&accinv, &prefix[j], &inv);     // inv = 1/(x_j - gx)
+            fe_mul(&accinv, &denom[j], &t); fe_copy(&accinv, &t);
+
+            // lambda = (y_j - gy) * inv
+            fe num, lam, lam2, x3, y3;
+            fe_sub(&pts[base + j].y, &gy, &num);
+            fe_mul(&num, &inv, &lam);
+            fe_sqr(&lam, &lam2);
+            fe_sub(&lam2, &gx, &t);                 // lam^2 - gx
+            fe_sub(&t, &pts[base + j].x, &x3);       // x3 = lam^2 - gx - x_j
+            fe_sub(&pts[base + j].x, &x3, &t);       // x_j - x3
+            fe_mul(&lam, &t, &t);                    // lam*(x_j - x3)
+            fe_sub(&t, &pts[base + j].y, &y3);       // y3 = lam*(x_j - x3) - y_j
+            fe_copy(&pts[base + j].x, &x3);
+            fe_copy(&pts[base + j].y, &y3);
         }
     }
 }
@@ -635,7 +703,7 @@ __global__ void k_step(ECPoint *pts, const uint64_t *seeds, int n_lanes,
 #define THREADS_PER_BLOCK 128
 
 struct GpuSearchCtx {
-    ECPoint *d_pts;
+    AffinePoint *d_pts;
     uint64_t *d_seeds;
     int n_lanes;
     unsigned long long step_base;
@@ -688,6 +756,21 @@ extern "C" int gpu_hash160_batch(const uint8_t *keys, int n, uint8_t *out20) {
     return e == cudaSuccess ? 0 : -(int)e;
 }
 
+extern "C" int gpu_fe_inv_batch(const uint8_t *in, int n, uint8_t *out) {
+    uint8_t *d_in = nullptr, *d_out = nullptr;
+    cudaError_t e;
+    if ((e = cudaMalloc(&d_in, (size_t)n * 32)) != cudaSuccess) return -(int)e;
+    if ((e = cudaMalloc(&d_out, (size_t)n * 32)) != cudaSuccess) { cudaFree(d_in); return -(int)e; }
+    cudaMemcpy(d_in, in, (size_t)n * 32, cudaMemcpyHostToDevice);
+    int blocks = (n + 255) / 256;
+    k_fe_inv_batch<<<blocks, 256>>>(d_in, n, d_out);
+    e = cudaDeviceSynchronize();
+    if (e == cudaSuccess) cudaMemcpy(out, d_out, (size_t)n * 32, cudaMemcpyDeviceToHost);
+    cudaFree(d_in);
+    cudaFree(d_out);
+    return e == cudaSuccess ? 0 : -(int)e;
+}
+
 extern "C" GpuSearchCtx *gpu_search_init(const uint8_t *target20,
                                          const uint8_t *seeds_be, int n_lanes) {
     if (n_lanes <= 0 || n_lanes % gpu_search_lane_multiple() != 0) return nullptr;
@@ -705,7 +788,7 @@ extern "C" GpuSearchCtx *gpu_search_init(const uint8_t *target20,
     uint64_t *h_seeds = (uint64_t *)malloc((size_t)n_lanes * 4 * sizeof(uint64_t));
     seeds_be_to_limbs(seeds_be, n_lanes, h_seeds);
 
-    if (cudaMalloc(&ctx->d_pts, (size_t)n_lanes * sizeof(ECPoint)) != cudaSuccess) {
+    if (cudaMalloc(&ctx->d_pts, (size_t)n_lanes * sizeof(AffinePoint)) != cudaSuccess) {
         free(h_seeds); delete ctx; return nullptr;
     }
     if (cudaMalloc(&ctx->d_seeds, (size_t)n_lanes * 4 * sizeof(uint64_t)) != cudaSuccess) {
