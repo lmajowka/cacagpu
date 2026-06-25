@@ -1,1 +1,6 @@
 *Zone.Identifier
+
+# monitor runtime artifacts
+/targets/
+/monitor_state.json
+/monitor_bin

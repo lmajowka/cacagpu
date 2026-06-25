@@ -77,6 +77,8 @@ Abstrai a fonte da blockchain. Métodos mínimos:
 - `AddressStatus(addr string) (Status, error)` — `Status{BalanceSat int64, HasSpent bool, SpendingTxids []string}`.
 - `Tx(txid string) (Tx, error)` — inputs da tx (scriptSig/witness) para extração da pubkey.
 
+> **Nota (as-built):** a interface final expõe `AddressStatus(addr)` + `SpendingTx(addr)` — a busca da tx de gasto foi consolidada num único call a `/address/{addr}/txs`, dispensando `SpendingTxids`/`Tx(txid)`.
+
 Implementação default: **`MempoolSpaceSource`** sobre a REST de mempool.space
 (`GET /api/address/{addr}` → `chain_stats`/`mempool_stats`; `GET /api/tx/{txid}`).
 A interface permite mock nos testes e, no futuro, um backend de nó próprio.

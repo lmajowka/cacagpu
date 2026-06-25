@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"os"
+	"sort"
 )
 
 // State tracks which puzzles have already triggered, persisted to a JSON array of
@@ -39,6 +40,7 @@ func (s *State) Mark(num int) error {
 	for n := range s.fired {
 		nums = append(nums, n)
 	}
+	sort.Ints(nums)
 	b, err := json.Marshal(nums)
 	if err != nil {
 		return err
