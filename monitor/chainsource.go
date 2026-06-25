@@ -60,8 +60,12 @@ func (s *MempoolSpaceSource) getJSON(path string, v interface{}) error {
 			lastErr = err
 			continue
 		}
-		body, _ := io.ReadAll(resp.Body)
+		body, rerr := io.ReadAll(resp.Body)
 		resp.Body.Close()
+		if rerr != nil {
+			lastErr = rerr
+			continue
+		}
 		if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 {
 			lastErr = fmt.Errorf("GET %s: status %d", path, resp.StatusCode)
 			continue
