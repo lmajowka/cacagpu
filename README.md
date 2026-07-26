@@ -9,14 +9,15 @@ RIPEMD-160 all run in a CUDA kernel; Go drives the search and reports progress.
 The program works as follows:
 1. It prompts the user to enter a wallet number (1-160)
 2. It loads the corresponding `hash160` and key range from `data/`
-3. It launches a CUDA kernel with ~1M parallel "lanes", each starting at a
-   uniformly-random key in the range and walking forward
-4. Each lane's compressed public key is hashed to a Hash160 and compared to the
-   target; a match is written to `found_key_<prefix>.txt`
+3. It launches a CUDA kernel with ~64K parallel "walks", each starting at a
+   uniformly-random key in the range
+4. Each walk sweeps a contiguous block of keys per round, hashing every
+   compressed public key to a Hash160 and comparing it to the target; a match is
+   written to `found_key_<prefix>.txt`
 
 ## Prerequisites
 
-- An NVIDIA GPU with a working CUDA driver (verified on an RTX 3050, ~80 Mkeys/s)
+- An NVIDIA GPU with a working CUDA driver (verified on an RTX 3050, ~650 Mkeys/s)
 - The CUDA toolkit (`nvcc`) and a native Linux Go toolchain (1.21+)
 - A C/C++ compiler (cgo links the GPU kernel into the Go binary)
 
@@ -47,7 +48,11 @@ make CUDA_ARCH=sm_75
 ## Notes
 
 - Large ranges are effectively unbounded and run until a match is found
-- Lanes walk forward from random starts and may pass the range maximum on huge
+- Walks sweep outward from random starts and may pass the range maximum on huge
   ranges; this is harmless, since only the in-range key produces the target hash
 - Correctness of the GPU math is verified against the CPU reference in
-  `gpu_test.go` (run `make test`)
+  `gpu_test.go` (run `make test`), including a test that every key a round
+  claims to cover is actually checked
+- `./bench.sh` rebuilds and reports steady-state throughput; use it rather than
+  eyeballing a short run, since the card boosts well above its sustained clock
+  for the first minute

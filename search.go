@@ -9,21 +9,23 @@ import (
 	"time"
 )
 
-// targetLanes is the number of independent keys searched in parallel on the
-// GPU. Each lane gets its own uniformly-random start in [minKey, maxKey] and
-// marches forward (key += 1 per step). It is rounded down to a multiple of the
-// kernel's lane granularity. ~1M lanes keeps the RTX-class GPU busy while using
-// modest device memory (~128 MB for points + seeds).
-const targetLanes = 1 << 20
+// targetWalks is the number of independent walks searched in parallel on the
+// GPU — one per kernel thread. Each walk gets its own uniformly-random start in
+// [minKey, maxKey] and sweeps outward a block of keys at a time. It is rounded
+// down to a multiple of the kernel's walk granularity. 64K walks is several
+// times the card's resident-thread count, which is enough to hide launch tails
+// without inflating seeding cost or the per-thread scratch footprint.
+const targetWalks = 1 << 16
 
-// stepsPerLaunch is how many keys each lane advances per kernel launch. The
+// roundsPerLaunch is how many rounds each walk advances per kernel launch. The
 // launch is synchronous, so this bounds how often we can print progress and
 // re-check for a match; it trades scheduling overhead against responsiveness.
-const stepsPerLaunch = 256
+// One round is already ~17M keys across all walks, so a couple is plenty.
+const roundsPerLaunch = 2
 
 // searchForPrivateKey searches for a private key whose compressed public key
-// hashes to targetHash160, within [minKey, maxKey], on the NVIDIA GPU. Lanes
-// walk forward from random starts and may pass maxKey on huge puzzle ranges
+// hashes to targetHash160, within [minKey, maxKey], on the NVIDIA GPU. Walks
+// sweep outward from random starts and may pass maxKey on huge puzzle ranges
 // (harmless: only the in-range key produces the target hash160).
 func searchForPrivateKey(minKey, maxKey *big.Int, targetHash160 []byte) {
 	if n, err := gpuDeviceCount(); err != nil || n < 1 {
@@ -38,28 +40,35 @@ func searchForPrivateKey(minKey, maxKey *big.Int, targetHash160 []byte) {
 	rangeLen := new(big.Int).Sub(maxKey, minKey)
 	rangeLen.Add(rangeLen, big.NewInt(1))
 
-	// Choose a lane count that is a multiple of the kernel granularity and no
+	// Choose a walk count that is a multiple of the kernel granularity and no
 	// larger than the range itself (only relevant for tiny ranges).
-	mult := gpuSearchLaneMultiple()
-	nLanes := targetLanes
-	if big.NewInt(int64(nLanes)).Cmp(rangeLen) > 0 && rangeLen.IsInt64() {
-		nLanes = int(rangeLen.Int64())
+	mult := gpuSearchWalkMultiple()
+	keysPerRound := gpuSearchKeysPerRound()
+	nWalks := targetWalks
+	if big.NewInt(int64(nWalks)).Cmp(rangeLen) > 0 && rangeLen.IsInt64() {
+		nWalks = int(rangeLen.Int64())
 	}
-	nLanes = (nLanes / mult) * mult
-	if nLanes < mult {
-		nLanes = mult
+	nWalks = (nWalks / mult) * mult
+	if nWalks < mult {
+		nWalks = mult
 	}
 
-	// Give every lane its own uniformly-random starting key in [minKey, maxKey],
-	// laid out as nLanes consecutive big-endian 32-byte scalars.
-	seeds := make([]byte, nLanes*32)
+	// Give every walk its own uniformly-random starting key in [minKey, maxKey],
+	// laid out as nWalks consecutive big-endian 32-byte scalars. A walk covers
+	// keys on both sides of its seed, so keep every seed above that half-width;
+	// only reachable for the tiny low-numbered puzzles.
+	minSeed := big.NewInt(int64(keysPerRound / 2))
+	seeds := make([]byte, nWalks*32)
 	var firstSeed *big.Int
-	for i := 0; i < nLanes; i++ {
+	for i := 0; i < nWalks; i++ {
 		off, err := rand.Int(rand.Reader, rangeLen)
 		if err != nil {
 			off = big.NewInt(0)
 		}
 		key := off.Add(off, minKey)
+		if key.Cmp(minSeed) < 0 {
+			key.Set(minSeed)
+		}
 		if i == 0 {
 			firstSeed = new(big.Int).Set(key)
 		}
@@ -67,11 +76,12 @@ func searchForPrivateKey(minKey, maxKey *big.Int, targetHash160 []byte) {
 		copy(seeds[i*32+32-len(kb):(i+1)*32], kb)
 	}
 
-	fmt.Printf("%sStarting GPU key search with %d lanes...%s\n", ColorBlue, nLanes, ColorReset)
-	fmt.Printf("%sRandom start point (lane 0): %s%s%s\n",
+	fmt.Printf("%sStarting GPU key search with %d walks x %d keys/round...%s\n",
+		ColorBlue, nWalks, keysPerRound, ColorReset)
+	fmt.Printf("%sRandom start point (walk 0): %s%s%s\n",
 		ColorCyan, ColorBoldCyan, hex.EncodeToString(firstSeed.Bytes()), ColorReset)
 
-	s, err := gpuSearchInit(targetHash160, seeds, nLanes)
+	s, err := gpuSearchInit(targetHash160, seeds, nWalks)
 	if err != nil {
 		fmt.Printf("%sGPU init failed: %v%s\n", ColorRed, err, ColorReset)
 		return
@@ -80,26 +90,31 @@ func searchForPrivateKey(minKey, maxKey *big.Int, targetHash160 []byte) {
 
 	startTime := time.Now()
 	lastReport := startTime
-	var totalKeys uint64
+	var totalKeys, lastKeys uint64
 
 	for {
-		found, key, err := s.run(stepsPerLaunch)
+		found, key, err := s.run(roundsPerLaunch)
 		if err != nil {
 			fmt.Printf("%sGPU search error: %v%s\n", ColorRed, err, ColorReset)
 			return
 		}
-		totalKeys += uint64(nLanes) * stepsPerLaunch
+		totalKeys += uint64(nWalks) * roundsPerLaunch * uint64(keysPerRound)
 
 		if found {
 			reportMatch(key, targetHash160)
 			return
 		}
 
+		// Report both the cumulative average and the rate over just the last
+		// interval. The card boosts above its sustained clock when cold, so the
+		// cumulative figure stays optimistic for minutes; the interval rate is
+		// what to compare when benchmarking.
 		if now := time.Now(); now.Sub(lastReport) >= 10*time.Second {
-			lastReport = now
-			kps := float64(totalKeys) / time.Since(startTime).Seconds()
-			fmt.Printf("%sChecked %d keys (%.2f Mkeys/sec)%s\n",
-				ColorCyan, totalKeys, kps/1e6, ColorReset)
+			avg := float64(totalKeys) / now.Sub(startTime).Seconds()
+			cur := float64(totalKeys-lastKeys) / now.Sub(lastReport).Seconds()
+			lastReport, lastKeys = now, totalKeys
+			fmt.Printf("%sChecked %d keys (%.2f Mkeys/sec now, %.2f avg)%s\n",
+				ColorCyan, totalKeys, cur/1e6, avg/1e6, ColorReset)
 		}
 	}
 }

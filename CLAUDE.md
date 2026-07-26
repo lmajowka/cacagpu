@@ -51,7 +51,7 @@ The tool searches private keys within a puzzle's defined range to find the key m
 ### Flow
 
 1. `main.go` — entry point: loads data, prompts for wallet number (1–160), resolves the target Hash160 and key range, then calls `searchForPrivateKey`.
-2. `search.go` — GPU search driver. Generates the random per-lane seeds, drives the CUDA kernel in batches of `stepsPerLaunch` keys, logs throughput every 10 seconds, and on match writes the private key to `found_key_<hash160prefix>.txt`. See **Search algorithm** below.
+2. `search.go` — GPU search driver. Generates the random per-walk seeds, drives the CUDA kernel `roundsPerLaunch` rounds at a time, logs throughput every 10 seconds (both the interval rate and the cumulative average), and on match writes the private key to `found_key_<hash160prefix>.txt`. See **Search algorithm** below.
 3. `gpu.go` — cgo bindings to the CUDA library (`gpu/secp256k1_gpu.{h,cu}`): device detection, the search lifecycle (`gpuSearchInit`/`run`/`free`), and `gpuHash160Batch` (used only by the correctness test).
 4. `gpu/secp256k1_gpu.cu` — the CUDA kernel: 256-bit field arithmetic mod p (64-bit limbs + `__int128`), Jacobian EC point add/double + base-point scalar mult, SHA-256 and RIPEMD-160, plus the seed/step/hash kernels. `gpu/secp256k1_gpu.h` is the `extern "C"` interface.
 5. `bitcoin.go` — CPU **reference** primitives used to validate the GPU: `privateKeyToHash160` (`btcsuite/btcd` secp256k1 + `btcutil.Hash160`) and `privateKeyToAddress` (unused).
@@ -71,35 +71,101 @@ A standalone utility (its own `main` package) that converts `data/wallets.json` 
 
 ### Search algorithm (GPU)
 
-The whole hot loop runs on the GPU (~80 Mkeys/s on an RTX 3050). It uses the same
-incremental design as the old CPU engine, now massively parallel:
+The whole hot loop runs on the GPU (~650 Mkeys/s on an RTX 3050). The design is
+the VanitySearch-style "group + symmetry" scheme:
 
-- **Lanes.** `searchForPrivateKey` (`search.go`) picks ~`targetLanes` (1M, rounded to
-  `gpuSearchLaneMultiple()`) independent lanes. Each lane gets a uniformly-random
-  start key in `[minKey, maxKey]` and walks forward (`key += 1` per step). Random
-  starts make each run sample different regions of the range.
-- **Incremental point addition.** `gpu_search_init` seeds one Jacobian point per lane
-  with a full base-point scalar multiplication (`k_seed`). After that, each step adds
-  `G` to every lane with one mixed EC addition (`point_add_affine`) — no scalar mult
-  in the hot loop.
-- **Batched (Montgomery) inversion.** Each GPU thread owns `LANES_PER_THREAD` (16) lanes
-  and converts them to affine with a single field inversion (`fe_inv`, Fermat
-  `a^(p-2)`) amortized across its lanes — the inversion is the dominant cost, so this
-  constant is the main throughput knob. The `k_step` kernel then hashes each lane
-  (SHA-256 → RIPEMD-160) and compares to the target; on match it `atomicCAS`-claims
-  the result and records `seed[lane] + step` as the private key.
-- **Host loop.** `gpu_search_run` advances every lane by `stepsPerLaunch` keys per
-  synchronous launch; persistent point state lives in device memory across launches so
-  Go can report progress and check for a match between batches.
-- Lanes may walk past `maxKey` on huge ranges; harmless, since only the in-range key
-  produces the target hash160. (No per-lane max bound, unlike the old CPU `maxTick`.)
+- **Walks.** `searchForPrivateKey` (`search.go`) starts `targetWalks` (64K, rounded
+  to `gpuSearchWalkMultiple()`) independent walks — one per kernel thread. Each
+  gets a uniformly-random start in `[minKey, maxKey]`. Random starts make each run
+  sample different regions of the range.
+- **Groups.** Each round, a walk covers the `GRP_KEYS = 2*GRP_HALF+1` keys *centred*
+  on its current point: the centre itself plus `P ± iG` for `i = 1..GRP_HALF`. It
+  then jumps the centre forward by `GRP_KEYS`, so successive rounds tile the key
+  space contiguously — no gaps, no overlap.
+- **One inversion per round.** The whole round costs a single `fe_inv`, for two
+  compounding reasons:
+  - Montgomery's trick batches the `GRP_HALF+1` denominators `(Px - x(iG))` into
+    one inversion, amortizing its ~270 multiplies across the group.
+  - The **± symmetry** halves how many denominators exist at all: `-Q` has the same
+    x as `Q`, so `P+iG` and `P-iG` *share* the denominator `Px - x(iG)`. One
+    inverse yields two keys.
 
-**Correctness is verified by `gpu_test.go`**: `TestGPUHash160MatchesReference` asserts
-the GPU field/curve/hash pipeline yields byte-identical hash160s to the CPU reference
-`privateKeyToHash160` across fixed + random keys, and `TestGPUSearchFindsKey` drives the
-full kernel against a known key. `search_test.go`'s `TestGeneratorHash160` anchors the
-reference itself. Silent math bugs produce wrong hashes, not crashes, so run `make test`
-(with `-count=1`) after any change to the kernel's field/curve/hash math.
+  Together these take the cost from ~14.4 field multiplies per key (the old
+  one-key-per-step design) to ~5.0.
+- **Group table.** `k_gtab` precomputes `(i+1)*G` affine for `i < GRP_HALF` plus the
+  jump point `GRP_KEYS*G`, once at startup. Every thread reads the same entry at the
+  same time, so these loads broadcast out of cache.
+- **Storage.** Only the batch *prefix* products are kept per thread; the denominators
+  are recomputed on the backward pass from the (round-invariant) centre and the
+  table, which is cheaper than keeping a second array of that size live.
+- **Host loop.** `gpu_search_run` advances every walk by `roundsPerLaunch` rounds per
+  synchronous launch; the centres live in device memory across launches so Go can
+  report progress and check for a match between batches.
+- **Match reporting.** The kernel records `(walk, signed offset)` and the host rebuilds
+  the scalar from its seed copy — no 256-bit arithmetic in the hot loop.
+
+#### Hashing
+
+SHA-256 and RIPEMD-160 are specialized for their fixed-shape inputs, which matters
+much more than it looks:
+
+- SHA-256 hashes exactly one block (33-byte compressed pubkey), so the message tail
+  is constant and `w[9..15]` are literals. The schedule is a **rolling 16-word
+  window** — the earlier materialized `w[64]` could not fit the register budget and
+  spilled hard.
+- RIPEMD-160's schedule/shift tables (`RL/RR/SL/SR`) are deliberately **function-local
+  `const`, not `__constant__`**. They index `X` and supply shift amounts, so they must
+  constant-fold to literals; under full unrolling they do, keeping `X[16]` in registers.
+  As `__constant__` arrays they stayed runtime values, forcing `X` into local memory
+  plus a constant load on each of the 160 round-halves.
+- Both hashes work in 32-bit words end to end; no byte arrays, and the target compare
+  is five word compares.
+
+#### Tuning notes
+
+The kernel is **compute-bound** (64-bit modular multiplies), and the card is
+**power-bound** at its 130 W cap (`power.max_limit` = 130 W, not raisable). Sustained
+is ~650 Mkeys/s on puzzle #60; short runs read high because the card boosts above its
+sustained clock for the first minute. **Benchmark with `./bench.sh`, and compare the
+per-interval rate, not the cumulative average.** To measure anything <5% reliably,
+lock clocks first: `sudo nvidia-smi -lgc 1800` / `-rgc`.
+
+Measured ablations (`-DBENCH_NO_HASH` skips hashing but keeps the EC work):
+
+- The hash rewrite alone took the kernel from ~174 to ~300 Mkeys/s. **Hashing was
+  ~46% of runtime**, not "essentially free" — an earlier profiling note claimed the
+  latter and was wrong. With the specialized hashes it is now nearly free again.
+- The group + ± symmetry restructure took ~310 to ~650 Mkeys/s.
+- `GRP_HALF` swept 64/128/256/512: 256 is best (~608 vs ~578 at 64), matching the
+  ~5.0 vs ~6.6 multiplies-per-key prediction. Past 256 the prefix array's local
+  memory outweighs the shrinking inversion share.
+- `MIN_BLOCKS_PER_SM` 4/6/8 (= 126/80/64 registers) all land within noise; 6 is
+  committed. Because the card is power-limited, small occupancy changes do not move
+  the needle — do not chase them without locked clocks.
+
+**Confirmed dead ends (do not retry without locked clocks):** hand-written PTX
+carry-chain `mul_wide` (ptxas already schedules the `__int128` version better); a
+dedicated Comba squaring (10 vs 16 limb-muls, but its data-dependent carry
+propagation measured *slower*, so `fe_sqr` just calls `fe_mul`); warp/block-batched
+inversion (a SIMT trap — one inversion per warp idles 31 lanes).
+
+#### Correctness
+
+Silent math bugs produce wrong hashes, not crashes, so run `make test` (with
+`-count=1`) after any change to the kernel's field/curve/hash math. `gpu_test.go`:
+
+- `TestGPUHash160MatchesReference` asserts the GPU field/curve/hash pipeline yields
+  byte-identical hash160s to the CPU reference `privateKeyToHash160` across fixed +
+  random keys.
+- `TestGPUSearchFindsKey` drives the full kernel against a known key.
+- `TestGPUSearchCoversEveryKey` is the **anti-gap gate**, and matters specifically
+  because of the group design: a kernel that skipped part of a block, mismapped an
+  offset sign, or left a hole at a round boundary would still be fast and still pass
+  the other two tests. It asserts every offset in a round is really found, and that
+  consecutive rounds abut exactly. Re-run it after any change to `GRP_HALF`, the
+  jump point, or the offset bookkeeping.
+
+`search_test.go`'s `TestGeneratorHash160` anchors the CPU reference itself.
 
 ### Other design notes
 

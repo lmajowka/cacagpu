@@ -26,22 +26,28 @@ typedef struct GpuSearchCtx GpuSearchCtx;
 /*
  * Initializes a search:
  *   target20:  the 20-byte hash160 to find.
- *   seeds_be:  n_lanes * 32 bytes, each a big-endian starting private key.
- * Each lane walks forward (key += 1 per step) from its seed. Returns NULL on
- * failure. n_lanes must be a multiple of gpu_search_lane_multiple().
+ *   seeds_be:  n_walks * 32 bytes, each a big-endian starting private key.
+ * Each walk sweeps outward from its seed a block of keys at a time (see
+ * gpu_search_keys_per_round), advancing so successive rounds tile the key
+ * space contiguously. Note a walk covers keys on *both* sides of its seed, so
+ * seeds must be at least gpu_search_keys_per_round()/2 above zero. Returns
+ * NULL on failure. n_walks must be a multiple of gpu_search_walk_multiple().
  */
 GpuSearchCtx *gpu_search_init(const unsigned char *target20,
-                              const unsigned char *seeds_be, int n_lanes);
+                              const unsigned char *seeds_be, int n_walks);
 
-/* Lanes must be a multiple of this (threads-per-block * lanes-per-thread). */
-int gpu_search_lane_multiple(void);
+/* Walk counts must be a multiple of this (one walk per thread). */
+int gpu_search_walk_multiple(void);
+
+/* Keys each walk covers per round; one field inversion serves the whole block. */
+int gpu_search_keys_per_round(void);
 
 /*
- * Advances every lane by `steps` keys, checking each against the target.
- * On match, writes the 32-byte big-endian private key into found_key_be and
- * returns 1. Returns 0 if no match in this batch, negative on CUDA error.
+ * Advances every walk by `rounds` rounds, checking every key it covers against
+ * the target. On match, writes the 32-byte big-endian private key into
+ * found_key_be and returns 1. Returns 0 if no match, negative on CUDA error.
  */
-int gpu_search_run(GpuSearchCtx *ctx, unsigned long long steps,
+int gpu_search_run(GpuSearchCtx *ctx, unsigned long long rounds,
                    unsigned char found_key_be[32]);
 
 void gpu_search_free(GpuSearchCtx *ctx);

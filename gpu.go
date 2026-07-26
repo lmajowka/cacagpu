@@ -36,9 +36,14 @@ func gpuDeviceName() (string, error) {
 	return string(buf[:n]), nil
 }
 
-// gpuSearchLaneMultiple returns the granularity lane counts must be a multiple of.
-func gpuSearchLaneMultiple() int {
-	return int(C.gpu_search_lane_multiple())
+// gpuSearchWalkMultiple returns the granularity walk counts must be a multiple of.
+func gpuSearchWalkMultiple() int {
+	return int(C.gpu_search_walk_multiple())
+}
+
+// gpuSearchKeysPerRound returns how many keys each walk covers per round.
+func gpuSearchKeysPerRound() int {
+	return int(C.gpu_search_keys_per_round())
 }
 
 // gpuHash160Batch computes hash160(compressed pubkey) for each 32-byte big-endian
@@ -70,34 +75,34 @@ func gpuHash160Batch(keys [][]byte) ([][]byte, error) {
 // gpuSearch is a handle to a running GPU search with persistent device state.
 type gpuSearch struct {
 	ctx    *C.GpuSearchCtx
-	nLanes int
+	nWalks int
 }
 
-// gpuSearchInit uploads the target and per-lane seed keys and seeds the device
-// points. seedsBE must be nLanes*32 bytes (big-endian keys), nLanes a multiple
-// of gpuSearchLaneMultiple().
-func gpuSearchInit(target []byte, seedsBE []byte, nLanes int) (*gpuSearch, error) {
+// gpuSearchInit uploads the target and per-walk seed keys, builds the group
+// table and seeds the device points. seedsBE must be nWalks*32 bytes
+// (big-endian keys), nWalks a multiple of gpuSearchWalkMultiple().
+func gpuSearchInit(target []byte, seedsBE []byte, nWalks int) (*gpuSearch, error) {
 	if len(target) != 20 {
 		return nil, fmt.Errorf("target must be 20 bytes, got %d", len(target))
 	}
-	if len(seedsBE) != nLanes*32 {
-		return nil, fmt.Errorf("seeds must be %d bytes, got %d", nLanes*32, len(seedsBE))
+	if len(seedsBE) != nWalks*32 {
+		return nil, fmt.Errorf("seeds must be %d bytes, got %d", nWalks*32, len(seedsBE))
 	}
 	ctx := C.gpu_search_init(
 		(*C.uchar)(unsafe.Pointer(&target[0])),
 		(*C.uchar)(unsafe.Pointer(&seedsBE[0])),
-		C.int(nLanes))
+		C.int(nWalks))
 	if ctx == nil {
 		return nil, fmt.Errorf("gpu_search_init failed")
 	}
-	return &gpuSearch{ctx: ctx, nLanes: nLanes}, nil
+	return &gpuSearch{ctx: ctx, nWalks: nWalks}, nil
 }
 
-// run advances every lane by `steps` keys. If a match is found it returns the
-// 32-byte big-endian private key.
-func (s *gpuSearch) run(steps uint64) (found bool, key []byte, err error) {
+// run advances every walk by `rounds` rounds (rounds*gpuSearchKeysPerRound()
+// keys each). If a match is found it returns the 32-byte big-endian key.
+func (s *gpuSearch) run(rounds uint64) (found bool, key []byte, err error) {
 	out := make([]byte, 32)
-	rc := int(C.gpu_search_run(s.ctx, C.ulonglong(steps), (*C.uchar)(unsafe.Pointer(&out[0]))))
+	rc := int(C.gpu_search_run(s.ctx, C.ulonglong(rounds), (*C.uchar)(unsafe.Pointer(&out[0]))))
 	if rc < 0 {
 		return false, nil, fmt.Errorf("gpu_search_run failed (code %d)", -rc)
 	}
