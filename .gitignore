@@ -1,1 +1,7 @@
 *Zone.Identifier
+
+# Built by make, for the local card. Never commit: a stale library breaks the link.
+gpu/*.o
+gpu/*.a
+bitcoin_finder
+found_key_*.txt
