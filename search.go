@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"crypto/rand"
 	"encoding/hex"
 	"fmt"
@@ -119,12 +120,15 @@ func searchForPrivateKey(minKey, maxKey *big.Int, targetHash160 []byte) {
 	}
 }
 
-// reportMatch prints the found key, verifies its hash160 against the target,
-// and writes it to a file (matching the original output format).
+// reportMatch verifies the target hash160 before printing or saving the key.
 func reportMatch(foundKey, targetHash160 []byte) {
 	h160, err := privateKeyToHash160(foundKey)
 	if err != nil {
 		fmt.Printf("%sFound a key but failed to verify it: %v%s\n", ColorRed, err, ColorReset)
+		return
+	}
+	if !bytes.Equal(h160, targetHash160) {
+		fmt.Printf("%sVerification failed: hash160 does not match the target.%s\n", ColorRed, ColorReset)
 		return
 	}
 	privateKeyHex := hex.EncodeToString(foundKey)
